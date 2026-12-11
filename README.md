@@ -1,6 +1,15 @@
 # AirLink
 
-Low-latency, high-fidelity two-way P2P audio link. Both ends run the same binary.
+Low-latency, high-fidelity IP audio link for broadcast: two-way talkback, or a one-way
+studio-to-transmitter link (STL). Both ends run the same binary, with a GUI or headless.
+
+**Highlights**
+- Opus low-delay (2.5 ms codec delay) or bit-perfect 24-bit PCM
+- About 30–45 ms end to end on fibre, held at a **fixed, known delay** so the top of the hour lands right
+- **Clock recovery** by high-quality resampling (no dropped frames), or bit-exact passthrough when both ends are GPS-locked
+- **Dual-path bonding**: send over fibre and 4G at once; the receiver plays whichever copy arrives first
+- The transmitter end dials the studio, so it needs **no port forward**
+- Round-trip and end-to-end delay measurement, silence/link alarms, and a JSON status file
 
 ## Codec choice
 
@@ -69,20 +78,75 @@ cargo build --release && ./target/release/airlink
 ```
 (Install the same dependencies as above first.)
 
+## Using it as an STL
+
+Studio (send only; needs UDP 5004 reachable, either a forwarded port or a public IP):
+```sh
+airlink --send --stl --key s3cret -i "Scarlett"
+```
+Transmitter site (receive only; works behind NAT or 4G CGNAT because it dials out):
+```sh
+airlink --receive --stl --key s3cret --peer studio.example.com -o "USB Audio"
+```
+`--stl` = Opus 256k stereo, 5 ms frames, a 20 ms fixed buffer and redundancy 1, about **600 kb/s up
+from the studio** per path and under 1 kb/s back.
+
+### Dual path (fibre + 4G)
+
+Give the transmitter end one `--via` per local address. Every packet goes out on every path,
+and a path can drop entirely without a glitch:
+```sh
+airlink --receive --stl --key s3cret --peer studio.example.com \
+        --via 192.168.1.20 --via 10.64.12.7
+```
+macOS and Windows send each socket out of the interface that owns its address. **On Linux,** add
+source-based routing so the 4G-addressed socket really uses the 4G link (example for `wwan0`):
+```sh
+sudo ip route add default dev wwan0 table 100
+sudo ip rule add from 10.64.12.7 table 100
+```
+Set the buffer for the slower path: a fibre-only buffer of 20 ms is fine, but bonded with 4G
+use about 60–100 ms.
+
+### Clock
+
+- `--clock recover` (default): the receiver follows the sender's crystal with a 48-tap
+  windowed-sinc resampler (> 95 dB SNR) under a slow control loop, so the delay stays
+  fixed to within about a millisecond and nothing is dropped.
+- `--clock locked`: both soundcards are on the same external reference (for example GPS word
+  clock). Audio passes through bit-exact.
+
+### Delay, monitoring and the pips
+
+The receiver measures round-trip time every 250 ms and computes the true end-to-end delay
+(sender input + frame + codec + network + buffer + output). Both ends show it, and both can write it:
+```sh
+airlink --send --stl --key s3cret --status-file /run/airlink.json \
+        --alarm-cmd 'curl -s -d "$AIRLINK_EVENT: $AIRLINK_DETAIL" ntfy.sh/my-stl'
+```
+`/run/airlink.json` (rewritten every second):
+```json
+{"time":1765443600,"direction":"send only","link_up":true,"silent":false,"delay_ms":37.42,
+ "rtt_ms":0.00,"buffer_ms":0.00,"drift_ppm":0.000,…,"remote":{"delay_ms":37.42,"buffer_ms":19.98,
+ "concealed":0,"late":0,"drift_ppm":-12.410,"locked":false,"silent":false}}
+```
+A pips generator can read `delay_ms` and fire that much early, so the pips leave the transmitter on time.
+Alarm events: `link_up`, `link_down`, `silence` (below -50 dBFS for `--silence` seconds) and `audio_ok`.
+
 ## GUI
 
-- **Call / Answer**: Call needs the peer address. Answer waits for whoever calls (forward UDP 5004).
-- Codec, bitrate, frame size, channels, jitter buffer, redundancy, input/output device
-- Live send/receive peak meters with an −18 dBFS alignment mark
-- Status: Idle / Waiting / Calling / Connected (amber when lossy)
-- Stats: latency estimate, buffer depth, packets/s, concealed, late, underruns, drift fixes
+- Presets: **Two-way talkback** and **STL (low latency)**
+- Direction (two-way, send or receive), connect to a peer or wait to be contacted, shared key
+- Codec, bitrate, frame size, channels, buffer, clock mode, redundancy and devices
+- Advanced: local port, a second peer, and network paths (local IPs for bonding)
+- Big **link delay** readout, round trip, buffer vs target, clock drift (ppm), packets per path,
+  concealed/late, the far end's health (when sending), and an event log
 
 ## Headless
 
 ```sh
 airlink --list
-airlink --headless -i "Scarlett" -o "Scarlett"          # studio end, answers
-airlink --peer studio.example.com -i "MacBook"           # remote end, calls
+airlink --help      # all options
 ```
 
 ### Useful presets
@@ -100,25 +164,25 @@ airlink --peer studio.example.com --bitrate 192 --frame 10 --jitter 60 --redunda
 
 ## How it works
 
-- **Capture**: the soundcard callback slices audio into frames (2.5/5/10/20 ms) and hands
-  them to the encoder thread without blocking.
-- **Transport**: one UDP packet per frame, with a 16-byte header and a 64-bit sequence
-  number. With `--redundancy N`, each packet also carries the previous N frames, so a single
-  lost packet is recovered with no extra delay. (In CELT-only mode, Opus has no in-band FEC,
-  so this does that job instead.)
-- **Jitter buffer**: reorders packets by sequence number and pre-buffers to the target depth.
-  Gaps are concealed with Opus PLC. Clock drift between the two soundcards is corrected by
-  dropping or inserting one frame when the buffer stays outside its band for a while.
-- **Stats line**: shows packets/s, concealed frames, late packets, buffer depth, underruns and
-  drift corrections.
+- **Capture**: the soundcard callback slices audio into frames (2.5/5/10/20 ms) and hands them
+  to the encoder thread without blocking.
+- **Transport (protocol v2)**: UDP. Audio packets have a 22-byte header with a 64-bit sequence number,
+  plus `--redundancy N` copies of the previous frames. The receiver sends a report every 250 ms.
+  That registers it with the sender (opening NAT), measures RTT through an echo, and carries its
+  buffer, loss, drift and delay back. A link token derived from `--key` rejects strangers.
+  (Protocol v2 does not talk to 0.3.x.)
+- **Paths**: one socket per `--via`. Audio goes out on all of them; frames are de-duplicated by
+  sequence number in the jitter buffer.
+- **Jitter buffer**: fixed target depth. Gaps are concealed with Opus PLC. Frame drop is a backstop only.
+- **Clock recovery**: a PI controller trims the resample ratio (±500 ppm max) to hold buffer + resampler
+  depth at target; it settles within a couple of minutes and holds the delay to within about 1 ms.
 
 ## Roadmap
 
-- Adaptive jitter target, which learns from measured network jitter
-- Resampling-based drift correction instead of frame drop/insert
-- Encryption (Noise/ChaCha20) and a peer password
+- Retransmission requests when the round trip fits inside the buffer
+- Silence failover to a local emergency audio file at the transmitter
+- Encryption (Noise/ChaCha20)
 - Directory/rendezvous server and NAT hole-punching
-- Multi-network bonding
 - EBU 3326 SIP mode for Comrex/Tieline interop
 - Code signing (Apple Developer ID, Windows Authenticode)
 - Saved settings and remote phonebook in the GUI

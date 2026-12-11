@@ -156,7 +156,7 @@ where
                     let _ = tx.try_send(full); // never block the audio thread
                 }
             }
-            Stats::bump_peak(&stats.in_peak, peak);
+            stats.bump_in(peak);
         },
         |e| eprintln!("\ninput stream error: {e}"),
         None,
@@ -170,12 +170,13 @@ pub fn start_output(
     buffer: u32,
     jitter: Arc<Mutex<Jitter>>,
     stats: Arc<Stats>,
+    locked: bool,
 ) -> Res<(Stream, StreamConfig, SampleFormat)> {
     let (cfg, fmt) = pick_config(dev, false, 2, buffer)?;
     let stream = match fmt {
-        SampleFormat::F32 => build_output::<f32>(dev, &cfg, jitter, stats)?,
-        SampleFormat::I32 => build_output::<i32>(dev, &cfg, jitter, stats)?,
-        SampleFormat::I16 => build_output::<i16>(dev, &cfg, jitter, stats)?,
+        SampleFormat::F32 => build_output::<f32>(dev, &cfg, jitter, stats, locked)?,
+        SampleFormat::I32 => build_output::<i32>(dev, &cfg, jitter, stats, locked)?,
+        SampleFormat::I16 => build_output::<i16>(dev, &cfg, jitter, stats, locked)?,
         f => return Err(format!("unsupported output sample format {f:?}").into()),
     };
     stream.play()?;
@@ -187,12 +188,13 @@ fn build_output<T>(
     cfg: &StreamConfig,
     jitter: Arc<Mutex<Jitter>>,
     stats: Arc<Stats>,
+    locked: bool,
 ) -> Res<Stream>
 where
     T: SizedSample + FromSample<f32>,
 {
     let out_ch = cfg.channels as usize;
-    let mut player = Player::new(jitter);
+    let mut player = Player::new(jitter, stats.clone(), locked);
     let stream = dev.build_output_stream(
         cfg,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -212,7 +214,7 @@ where
                     }
                 }
             }
-            Stats::bump_peak(&stats.out_peak, peak);
+            stats.bump_out(peak);
         },
         |e| eprintln!("\noutput stream error: {e}"),
         None,
