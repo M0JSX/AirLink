@@ -409,67 +409,29 @@ impl Link {
         }
 
         // One receive thread per path.
+        let net = Arc::new(NetCtx {
+            dir,
+            tok,
+            sender_lat_us,
+            peers: peers.clone(),
+            jitter: jitter.clone(),
+            stats: stats.clone(),
+        });
         for (i, sock) in socks.iter().enumerate() {
             let sock = sock.clone();
-            let peers = peers.clone();
-            let jitter = jitter.clone();
-            let stats = stats.clone();
+            let net = net.clone();
             let stop = stop.clone();
             threads.push(std::thread::Builder::new().name(format!("airlink-rx{i}")).spawn(
                 move || {
                     let mut buf = vec![0u8; 65536];
-                    let mut out = Vec::with_capacity(64);
+                    let mut reply = Vec::with_capacity(64);
                     while !stop.load(Relaxed) {
                         let (n, src) = match sock.recv_from(&mut buf) {
                             Ok(r) => r,
                             Err(_) => continue, // timeout, or ICMP unreachable on Windows
                         };
-                        let Some((t, pkt)) = proto::parse(&buf[..n]) else { continue };
-                        if t != tok {
-                            continue;
-                        }
-                        let now = now_us(start);
-                        match pkt {
-                            Packet::Audio { p, seq, blocks } if dir.receives() => {
-                                {
-                                    let mut pt = peers.lock().unwrap();
-                                    if pt.fixed.is_empty() {
-                                        pt.learn(src, i, now);
-                                    }
-                                }
-                                stats.rx_packets.fetch_add(1, Relaxed);
-                                stats.path_rx[i].fetch_add(1, Relaxed);
-                                stats.last_audio_us.store(now, Relaxed);
-                                let mut j = jitter.lock().unwrap();
-                                for (b, data) in blocks.iter().enumerate() {
-                                    if (b as u64) <= seq {
-                                        j.insert(p, seq - b as u64, data, b == 0);
-                                    }
-                                }
-                            }
-                            Packet::Report(r) if dir.sends() => {
-                                {
-                                    let mut pt = peers.lock().unwrap();
-                                    if pt.fixed.is_empty() || !pt.fixed.contains(&src) {
-                                        pt.learn(src, i, now);
-                                    }
-                                }
-                                stats.last_report_us.store(now, Relaxed);
-                                if dir == Direction::Send {
-                                    stats.delay_us.store(r.delay_us as u64, Relaxed);
-                                }
-                                *stats.remote.lock().unwrap() = Some(r);
-                                proto::build_echo(&mut out, tok, r.t_us, sender_lat_us);
-                                let _ = sock.send_to(&out, src);
-                            }
-                            Packet::Echo { t_us, sender_lat_us } if dir.receives() => {
-                                let rtt = now.saturating_sub(t_us);
-                                let old = stats.rtt_us.load(Relaxed);
-                                let smooth = if old == 0 { rtt } else { (old * 7 + rtt) / 8 };
-                                stats.rtt_us.store(smooth, Relaxed);
-                                stats.sender_lat_us.store(sender_lat_us as u64, Relaxed);
-                            }
-                            _ => {}
+                        if net.handle(&buf[..n], src, i, now_us(start), &mut reply) {
+                            let _ = sock.send_to(&reply, src);
                         }
                     }
                 },
@@ -615,6 +577,72 @@ impl Drop for Link {
         self.out_stream.take();
         for t in self.threads.drain(..) {
             let _ = t.join();
+        }
+    }
+}
+
+/// Everything a receive thread needs to act on one incoming packet.
+struct NetCtx {
+    dir: Direction,
+    tok: u32,
+    sender_lat_us: u32,
+    peers: Arc<Mutex<PeerTable>>,
+    jitter: Arc<Mutex<Jitter>>,
+    stats: Arc<Stats>,
+}
+
+impl NetCtx {
+    /// Handle one datagram that arrived on network path `path` from `src` at `now` (µs).
+    /// Returns true if `reply` holds a packet to send straight back to `src`.
+    fn handle(&self, buf: &[u8], src: SocketAddr, path: usize, now: u64, reply: &mut Vec<u8>) -> bool {
+        let Some((t, pkt)) = proto::parse(buf) else { return false };
+        if t != self.tok {
+            return false;
+        }
+        let stats = &self.stats;
+        match pkt {
+            Packet::Audio { p, seq, blocks } if self.dir.receives() => {
+                {
+                    let mut pt = self.peers.lock().unwrap();
+                    if pt.fixed.is_empty() {
+                        pt.learn(src, path, now);
+                    }
+                }
+                stats.rx_packets.fetch_add(1, Relaxed);
+                stats.path_rx[path].fetch_add(1, Relaxed);
+                stats.last_audio_us.store(now, Relaxed);
+                let mut j = self.jitter.lock().unwrap();
+                for (b, data) in blocks.iter().enumerate() {
+                    if (b as u64) <= seq {
+                        j.insert(p, seq - b as u64, data, b == 0);
+                    }
+                }
+                false
+            }
+            Packet::Report(r) if self.dir.sends() => {
+                {
+                    let mut pt = self.peers.lock().unwrap();
+                    if !pt.fixed.contains(&src) {
+                        pt.learn(src, path, now);
+                    }
+                }
+                stats.last_report_us.store(now, Relaxed);
+                if self.dir == Direction::Send {
+                    stats.delay_us.store(r.delay_us as u64, Relaxed);
+                }
+                *stats.remote.lock().unwrap() = Some(r);
+                proto::build_echo(reply, self.tok, r.t_us, self.sender_lat_us);
+                true
+            }
+            Packet::Echo { t_us, sender_lat_us } if self.dir.receives() => {
+                let rtt = now.saturating_sub(t_us);
+                let old = stats.rtt_us.load(Relaxed);
+                let smooth = if old == 0 { rtt } else { (old * 7 + rtt) / 8 };
+                stats.rtt_us.store(smooth, Relaxed);
+                stats.sender_lat_us.store(sender_lat_us as u64, Relaxed);
+                false
+            }
+            _ => false,
         }
     }
 }
@@ -776,6 +804,69 @@ mod tests {
         let c = LinkConfig::default(); // Opus 256k stereo 5 ms, redundancy 1
         // payload 160 B; packet 22 + 2*(2+160) = 346; +28 IP/UDP = 374 B * 200/s
         assert!((c.wire_kbps() - 598.4).abs() < 0.5, "{}", c.wire_kbps());
+    }
+
+    #[test]
+    fn report_echo_exchange_learns_peer_and_measures_rtt() {
+        let studio: SocketAddr = "192.0.2.10:5004".parse().unwrap();
+        let tx_site: SocketAddr = "198.51.100.20:40001".parse().unwrap();
+        let tok = proto::token(Some("s3cret"));
+        let mk = |dir, fixed: Vec<SocketAddr>| {
+            let stats = Arc::new(Stats::with_paths(2));
+            NetCtx {
+                dir,
+                tok,
+                sender_lat_us: 8_000,
+                peers: Arc::new(Mutex::new(PeerTable { fixed, learned: Vec::new() })),
+                jitter: Arc::new(Mutex::new(Jitter::new(20.0, stats.clone()))),
+                stats,
+            }
+        };
+        let sender = mk(Direction::Send, vec![]); // studio: waits to be contacted
+        let receiver = mk(Direction::Receive, vec![studio]); // transmitter: dials the studio
+
+        // Transmitter reports at t=1000 µs; studio learns it on path 1 and echoes.
+        let mut pkt = Vec::new();
+        let r = Report { t_us: 1_000, delay_us: 37_000, ..Default::default() };
+        proto::build_report(&mut pkt, tok, &r);
+        let mut reply = Vec::new();
+        assert!(sender.handle(&pkt, tx_site, 1, 50, &mut reply));
+        let mut targets = Vec::new();
+        sender.peers.lock().unwrap().targets(60, 2, &mut targets);
+        assert_eq!(targets, vec![(tx_site, 1)]);
+        assert_eq!(sender.stats.delay_us.load(Relaxed), 37_000);
+
+        // Echo arrives back at t=31000 µs: RTT 30 ms; sender latency passed through.
+        assert!(!receiver.handle(&reply, studio, 0, 31_000, &mut Vec::new()));
+        assert_eq!(receiver.stats.rtt_us.load(Relaxed), 30_000);
+        assert_eq!(receiver.stats.sender_lat_us.load(Relaxed), 8_000);
+
+        // Audio from the studio lands in the receiver's jitter buffer and counts per path.
+        let p = StreamParams { codec: CodecKind::Pcm24, channels: 2, frame: 240 };
+        let mut hist = VecDeque::new();
+        hist.push_back(vec![0u8; 1440]);
+        proto::build_audio(&mut pkt, tok, p, 7, &hist);
+        receiver.handle(&pkt, studio, 1, 40_000, &mut reply);
+        assert_eq!(receiver.stats.path_rx[1].load(Relaxed), 1);
+        assert_eq!(receiver.stats.last_audio_us.load(Relaxed), 40_000);
+    }
+
+    #[test]
+    fn wrong_key_is_ignored() {
+        let stats = Arc::new(Stats::with_paths(1));
+        let ctx = NetCtx {
+            dir: Direction::Send,
+            tok: proto::token(Some("right")),
+            sender_lat_us: 0,
+            peers: Arc::new(Mutex::new(PeerTable::default())),
+            jitter: Arc::new(Mutex::new(Jitter::new(20.0, stats.clone()))),
+            stats,
+        };
+        let mut pkt = Vec::new();
+        proto::build_report(&mut pkt, proto::token(Some("wrong")), &Report::default());
+        let src: SocketAddr = "203.0.113.5:9999".parse().unwrap();
+        assert!(!ctx.handle(&pkt, src, 0, 0, &mut Vec::new()));
+        assert!(ctx.peers.lock().unwrap().list().is_empty(), "stranger must not become a peer");
     }
 
     #[test]
