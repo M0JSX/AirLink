@@ -12,6 +12,7 @@ mod engine;
 mod gui;
 mod jitter;
 mod proto;
+mod resample;
 
 pub type Res<T> = Result<T, Box<dyn std::error::Error>>;
 
